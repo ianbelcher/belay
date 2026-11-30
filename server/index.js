@@ -12,7 +12,7 @@ import { createPages } from './pages.js';
 import { Tunnels } from './tunnels.js';
 import { expandHome, log, sendJson } from './util.js';
 import { AGENT_IDS } from '../shared/template-core.js';
-import { closeShared } from './ssh.js';
+import { closeShared, setMuxHome } from './ssh.js';
 
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -78,6 +78,7 @@ button{font:inherit;padding:8px;border-radius:6px;border:0;background:#4c8dff;co
 
 export function start(cfg = config()) {
   fs.mkdirSync(cfg.dataDir, { recursive: true });
+  setMuxHome(cfg.dataDir);
   const baseUrl = `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${cfg.port}`;
   const store = new Store(cfg.dataDir);
   store.load();

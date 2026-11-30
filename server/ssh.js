@@ -8,24 +8,34 @@ import { sshOpts, sshDest, parseTarget } from '../shared/ssh.js';
 /** An ssh config of belay's own instead of yours (the tests' private server). */
 const configFile = () => process.env.BELAY_SSH_CONFIG || '';
 
-/**
- * Where belay's ssh connections share one login per host (ssh's ControlMaster): short, since a socket's path may
- * be no longer than 104 bytes on macOS, and only if it is a directory of this user's that no one else can use.
- */
-let muxDirCache;
-function muxDir() {
-  if (muxDirCache !== undefined) return muxDirCache;
-  muxDirCache = null;
-  if (process.env.BELAY_SSH_MUX === '0' || typeof process.getuid !== 'function') return null;
-  const dir = `/tmp/belay-${process.getuid()}`;
+/** The longest directory a control socket fits in: a socket's path may be no longer than 103 bytes on macOS, and ssh binds `<dir>/<40 hex>.<16 random>` before renaming it. */
+const MUX_DIR_MAX = 103 - 1 - 40 - 17;
+
+let muxHome = '';
+/** Tells ssh where belay's data directory is: its shared logins live in there (`<data>/ssh`). */
+export function setMuxHome(dataDir) { muxHome = dataDir || ''; }
+
+/** A directory of this user's that no one else can use, made if it is not there; null if it cannot be had. */
+function privateDir(dir) {
   try {
-    try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const st = fs.lstatSync(dir);
     if (!st.isDirectory() || st.uid !== process.getuid()) return null;
     if ((st.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
-    muxDirCache = dir;
-  } catch {}
-  return muxDirCache;
+    return dir;
+  } catch { return null; }
+}
+
+/**
+ * Where belay's ssh connections share one login per host (ssh's ControlMaster): `ssh` in belay's data directory,
+ * or `/tmp/belay-<uid>` when that path is too long for a socket. Looked up (and made again) every time, never
+ * remembered: a belay that runs for weeks outlives the directory, which a temp cleaner or a restart takes away,
+ * and ssh then cannot bind its socket.
+ */
+export function muxDir() {
+  if (process.env.BELAY_SSH_MUX === '0' || typeof process.getuid !== 'function') return null;
+  const own = muxHome && Buffer.byteLength(path.join(muxHome, 'ssh')) <= MUX_DIR_MAX ? privateDir(path.join(muxHome, 'ssh')) : null;
+  return own || privateDir(`/tmp/belay-${process.getuid()}`);
 }
 
 /** The hosts belay has a shared login to, to close when belay does. */

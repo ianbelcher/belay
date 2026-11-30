@@ -457,7 +457,7 @@ field belay says where ssh will really connect (`ssh -G`, which connects to noth
   matches it, or `Host *`), that is the user: the project's User field is off. It is only for hosts
   the config leaves to belay.
 - **One login per host.** belay's short connections to a host (files, media, putting the holder
-  there) share one ssh login (ControlMaster, sockets in `/tmp/belay-<uid>`), kept ten minutes after
+  there) share one ssh login (ControlMaster, sockets in `~/.belay/ssh`, or `/tmp/belay-<uid>` when that path is too long for a socket), kept ten minutes after
   the last and closed when belay quits: file lists are quick, and a key's passphrase or a second
   factor is asked for once. The holder's connection uses it when it is there.
 - **A host met for the first time** is trusted on first use (`StrictHostKeyChecking=accept-new`),

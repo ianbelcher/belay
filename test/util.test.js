@@ -113,3 +113,27 @@ test('your ssh config, read as ssh reads it: Host patterns in order, the first v
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ssh's shared logins live in the data directory, and the directory is made again when it has gone", async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { muxDir, setMuxHome, sshArgs } = await import('../server/ssh.js');
+  const home = fs.mkdtempSync('/tmp/bm-');
+  try {
+    setMuxHome(home);
+    const dir = path.join(home, 'ssh');
+    assert.equal(muxDir(), dir);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    fs.rmSync(dir, { recursive: true });
+    assert.ok(sshArgs('box').includes(`ControlPath=${dir}/%C`));
+    assert.ok(fs.statSync(dir).isDirectory(), 'a long-running belay gets the directory back on the next connection');
+    setMuxHome(path.join(home, 'x'.repeat(60)));
+    assert.equal(muxDir(), `/tmp/belay-${process.getuid()}`, 'a path too long for a socket falls back to /tmp');
+    fs.rmSync(`/tmp/belay-${process.getuid()}`, { recursive: true });
+    assert.equal(muxDir(), `/tmp/belay-${process.getuid()}`);
+    assert.ok(fs.existsSync(`/tmp/belay-${process.getuid()}`));
+  } finally {
+    setMuxHome('');
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
