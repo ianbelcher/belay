@@ -55,22 +55,21 @@ export function closeShared() {
 /**
  * ssh's arguments, up to and including the destination: belay's options, then `-p` and `[user@]host`. belay's
  * short connections to a host (files, media, putting the holder there) share one login, kept for ten minutes
- * after the last: much quicker, and a key's passphrase or a second factor asked for once. `share: 'use'` rides
- * on that login when there is one without starting one (the holder's connection, which stays up anyway);
- * `share: 'off'` keeps out of it (a tunnel, which must be a connection of its own). A host seen for the first
- * time is trusted on first use (`accept-new`; a key that has changed is still refused), unless your config
- * says otherwise.
+ * after the last: much quicker, and a key's passphrase or a second factor asked for once. `share: 'off'` keeps
+ * out of it: a connection that stays up and forwards a port (the holder's, a tunnel) must be one of its own,
+ * or the forward would belong to the shared login and end with it. A host seen for the first time is trusted
+ * on first use (`accept-new`; a key that has changed is still refused), unless your config says otherwise.
  */
 export function sshArgs(target, { forwards = true, extra = [], share = 'auto' } = {}) {
   const eff = effectiveTarget(target);
   const name = parseTarget(eff)?.name || '';
   const opts = sshOpts({ forwards, config: configFile() });
   if (!configOption(name, 'stricthostkeychecking')) opts.push('-o', 'StrictHostKeyChecking=accept-new');
-  const mux = muxDir();
-  if (mux && share === 'auto') shared.add(eff);
-  if (mux && share === 'auto') opts.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${mux}/%C`, '-o', 'ControlPersist=600');
-  else if (mux && share === 'use') opts.push('-o', 'ControlMaster=no', '-o', `ControlPath=${mux}/%C`);
-  else opts.push('-o', 'ControlPath=none');
+  const mux = share === 'auto' ? muxDir() : null;
+  if (mux) {
+    shared.add(eff);
+    opts.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${mux}/%C`, '-o', 'ControlPersist=600');
+  } else opts.push('-o', 'ControlPath=none');
   return [...opts, ...extra, ...sshDest(eff)];
 }
 

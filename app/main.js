@@ -38,8 +38,13 @@ async function appSettings() {
   let changed = false;
   if (!conf.token) { conf.token = crypto.randomBytes(24).toString('base64url'); changed = true; }
   const wanted = Number(process.env.BELAY_PORT) || conf.port || 7681;
-  const port = (await portFree(wanted)) ? wanted : await anyPort();
-  if (port !== conf.port && !process.env.BELAY_PORT) { conf.port = port; changed = true; }
+  // A belay just quit may hold the port a moment longer (quit and open again, as an update does): waited for,
+  // since every running session reports to this port and a belay on another hears none of them.
+  let free = await portFree(wanted);
+  for (let i = 0; i < 20 && !free && conf.port; i++) { await new Promise((r) => setTimeout(r, 250)); free = await portFree(wanted); }
+  const port = free ? wanted : await anyPort();
+  // The port is chosen once: one that was only busy this time is not given up for the next launch.
+  if (!conf.port && !process.env.BELAY_PORT) { conf.port = port; changed = true; }
   if (changed) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, JSON.stringify(conf, null, 2), { mode: 0o600 });

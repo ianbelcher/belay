@@ -14,11 +14,18 @@ mkdir -p "$HOOK_DIR" "$HOME/.claude" 2>/dev/null || exit 0
 
 cat > "$HOOK.tmp" <<'HOOK'
 #!/bin/sh
-# belay Claude Code hook. Forwards the hook payload (stdin) to the belay session this
-# terminal belongs to. Silent and harmless when not running under belay.
-[ -n "${BELAY_SESSION:-}" ] && [ -n "${BELAY_URL:-}" ] || exit 0
-command -v curl >/dev/null 2>&1 || exit 0
-curl -s -m 3 -X POST "$BELAY_URL/api/hook/claude?belay=$BELAY_SESSION" \
+# belay Claude Code hook. Forwards the hook payload (stdin) to the belay session this terminal
+# belongs to. Silent and harmless when not running under belay.
+[ -n "${BELAY_SESSION:-}" ] || exit 0
+payload=$(cat)
+# Through the holder that runs this terminal, when it takes hooks: it reaches belay over the connection
+# belay already has to it, and keeps what belay was away for.
+if [ -n "${BELAY_HOLD_ID:-}" ] && [ -x "${BELAY_HOLD:-}" ]; then
+  printf '%s' "$payload" | "$BELAY_HOLD" hook claude >/dev/null 2>&1 && exit 0
+fi
+# Else straight to belay (on a host: through the tunnel its connection carries).
+[ -n "${BELAY_URL:-}" ] && command -v curl >/dev/null 2>&1 || exit 0
+printf '%s' "$payload" | curl -s -m 3 -X POST "$BELAY_URL/api/hook/claude?belay=$BELAY_SESSION" \
   -H 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1
 exit 0
 HOOK

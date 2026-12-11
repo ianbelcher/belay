@@ -4,10 +4,13 @@
 //	belay-hold connect   relay stdin/stdout to the holder, starting it if need be (what belay runs over ssh)
 //	belay-hold daemon    run the holder in the foreground
 //	belay-hold ensure    start the holder if it is not running, and print its socket
+//	belay-hold hook <agent>   report an agent's hook (its JSON on stdin) for the session it runs in
 //	belay-hold version
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -63,8 +66,16 @@ func main() {
 			fatal("%v", err)
 		}
 		relay(conn)
+	case "hook":
+		agent := ""
+		if len(os.Args) > 2 {
+			agent = os.Args[2]
+		}
+		if err := sendHook(dir, agent); err != nil {
+			fatal("%v", err)
+		}
 	default:
-		fatal("usage: belay-hold connect|daemon|ensure|version")
+		fatal("usage: belay-hold connect|daemon|ensure|hook|version")
 	}
 }
 
@@ -114,4 +125,65 @@ func relay(conn net.Conn) {
 	go func() { io.Copy(os.Stdout, conn); done <- struct{}{} }()
 	<-done
 	conn.Close()
+}
+
+// sendHook hands an agent's hook payload (JSON on stdin) to the holder, for the session this runs in: the
+// holder passes it to belay over the connection belay already has, whatever that is. Only the payload's plain
+// values go (the event, the conversation, a message): a tool's input can be megabytes, and belay reads none of it.
+func sendHook(dir, agent string) error {
+	id := os.Getenv("BELAY_HOLD_ID")
+	if id == "" || agent == "" {
+		return fmt.Errorf("hook: not in a session of a holder's")
+	}
+	if home := os.Getenv("BELAY_HOME"); home != "" {
+		dir = home
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32<<20))
+	if err != nil {
+		return err
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("hook: the payload is not a JSON object: %v", err)
+	}
+	body := map[string]any{}
+	for k, v := range payload {
+		switch x := v.(type) {
+		case string:
+			if len(x) <= 4096 {
+				body[k] = x
+			}
+		case float64, bool:
+			body[k] = x
+		}
+	}
+	conn, err := net.DialTimeout("unix", sockPath(dir), 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	req, _ := json.Marshal(map[string]any{"rid": 1, "op": "hook", "id": id, "agent": agent, "body": body})
+	if _, err := conn.Write(frame(fReq, req)); err != nil {
+		return err
+	}
+	r := bufio.NewReader(conn)
+	for {
+		typ, p, err := readFrame(r)
+		if err != nil {
+			return err
+		}
+		if typ != fRes {
+			continue
+		}
+		var res struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		json.Unmarshal(p, &res)
+		if !res.OK {
+			return fmt.Errorf("hook: %s", res.Error)
+		}
+		return nil
+	}
 }

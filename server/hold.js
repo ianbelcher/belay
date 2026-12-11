@@ -223,9 +223,16 @@ export class Host extends EventEmitter {
       a.handlers.output(fresh, a.from);
     });
     conn.on('event', (ev) => {
-      if (ev.ev !== 'exit') return;
       const a = this.attached.get(ev.id);
       if (!a) return;
+      if (ev.ev === 'hook') {
+        // Numbered by the holder: one that comes again after a reconnect is not taken twice.
+        if (!(ev.seq > a.hooks)) return;
+        a.hooks = ev.seq;
+        a.handlers.hook?.(ev);
+        return;
+      }
+      if (ev.ev !== 'exit') return;
       this.attached.delete(ev.id);
       a.handlers.exit(ev);
     });
@@ -272,11 +279,14 @@ export class Host extends EventEmitter {
     return this.conn.request(op, args);
   }
 
+  /** Whether this holder passes on what agents' hooks report itself (else they need a way to belay of their own). */
+  get takesHooks() { return !!this.hello?.features?.includes('hooks'); }
+
   /** Attaches a followed session on this connection; a holder that no longer has it says so through `lost`. */
   async reattach(id, a) {
     const conn = this.conn;
     try {
-      const res = await conn.request('attach', { id, from: a.from });
+      const res = await conn.request('attach', { id, from: a.from, hooks: a.hooks });
       if (this.attached.get(id) === a) a.handlers.attached?.(res);
     } catch (e) {
       if (this.conn !== conn || this.attached.get(id) !== a) return;
@@ -288,10 +298,12 @@ export class Host extends EventEmitter {
   /**
    * Follows session `id` from offset `from`, now and after every reconnect: `output(bytes, next)`,
    * `exit(ev)`, `gap(had, at)` when output between was lost, `attached(info)` on every (re)attach, `lost(err)`
-   * when the holder does not have it. Works while the host is unreachable too: it attaches once it is back.
+   * when the holder does not have it, `hook(ev)` for what an agent's hooks in it report, those after number
+   * `hooks` (the ones that came while belay was away first). Works while the host is unreachable too: it
+   * attaches once it is back.
    */
-  follow(id, from, handlers) {
-    const a = { from, handlers };
+  follow(id, from, handlers, hooks = 0) {
+    const a = { from, handlers, hooks };
     this.attached.set(id, a);
     if (this.state === 'up') this.reattach(id, a);
   }
@@ -302,6 +314,26 @@ export class Host extends EventEmitter {
   }
 
   input(id, data) { this.conn?.input(id, data); }
+
+  /**
+   * Runs a short command on this machine through the holder, as no session of belay's: its exit code, or null
+   * when it could not be run or did not end in `ms`. Any holder does this, the oldest included.
+   */
+  async exec(argv, ms = 10000) {
+    if (this.state !== 'up') return null;
+    const id = `x.${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      await this.conn.request('spawn', { id, argv, cols: 80, rows: 24 });
+      return await new Promise((resolve) => {
+        const t = setTimeout(() => resolve(null), ms);
+        const done = (v) => { clearTimeout(t); resolve(v); };
+        this.follow(id, 0, { output() {}, exit: (ev) => done(ev.code), lost: () => done(null) });
+      });
+    } catch { return null; } finally {
+      this.attached.delete(id);
+      this.conn?.request('forget', { id }).catch(() => {});
+    }
+  }
 
   /**
    * A session's script as this holder should get it. A holder from before `interactive` starts it in a login
@@ -339,16 +371,21 @@ export function localHost({ dir }) {
   });
 }
 
+/** ssh's `-R` for the tunnel back to belay: a port on the host (`remote`) that reaches belay's here (`local`). */
+const reverse = (tunnel) => (tunnel ? ['-R', `${tunnel.remote}:127.0.0.1:${tunnel.local}`] : []);
+
 /**
- * The holder on a host, over ssh: put there first if need be, then `belay-hold connect`. The connection also
- * carries the tunnel back to belay (`tunnelPort`) that an agent's hooks report through.
+ * The holder on a host, over ssh: put there first if need be, then `belay-hold connect`. The connection asks
+ * for the tunnel back to belay (`tunnel`: { remote, local }) that an agent's hooks report through, and is a
+ * login of its own, not the shared one: a tunnel asked for there would stay with that login, and go when it
+ * does, with nothing here to say so. The host may refuse the tunnel (its port is taken there) and ssh then
+ * carries on without a word: whoever holds the Host asks the far end whether belay answers (see hookTunnel).
  */
-export function remoteHost(target, { tunnelPort } = {}) {
+export function remoteHost(target, { tunnel } = {}) {
   let name = null;
   return new Host(target, async () => {
     if (!name) name = await installHolder(target);
-    const tunnel = tunnelPort ? ['-R', `${tunnelPort}:127.0.0.1:${tunnelPort}`] : [];
-    const child = spawn('ssh', [...sshArgs(target, { share: 'use', extra: [...KEEPALIVE, ...tunnel] }), `exec ~/.belay/bin/${name} connect`], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('ssh', [...sshArgs(target, { share: 'off', extra: [...KEEPALIVE, ...reverse(tunnel)] }), `exec ~/.belay/bin/${name} connect`], { stdio: ['pipe', 'pipe', 'pipe'] });
     let err = '';
     child.stderr.on('data', (d) => { err = (err + d).slice(-2000); });
     await new Promise((resolve, reject) => {
@@ -364,4 +401,15 @@ export function remoteHost(target, { tunnelPort } = {}) {
       why: () => err.trim().split('\n').filter((l) => !/remote port forwarding failed/i.test(l)).pop() || '',
     };
   });
+}
+
+/**
+ * A connection to a host that is only the tunnel back to belay, for when the holder's connection did not get
+ * it: the ssh process, which ends when the connection does. Like the other, it cannot say whether the host
+ * gave it the port.
+ */
+export function hookTunnel(target, tunnel) {
+  const child = spawn('ssh', [...sshArgs(target, { share: 'off', extra: [...KEEPALIVE, '-N', ...reverse(tunnel)] })], { stdio: 'ignore' });
+  child.on('error', () => {});
+  return child;
 }

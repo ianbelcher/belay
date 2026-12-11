@@ -30,7 +30,22 @@ var (
 	exitedTTL      = 7 * 24 * time.Hour     // an exited session's status and output are kept this long unless forgotten
 	drainWait      = 500 * time.Millisecond // after a process exits, how long its last output may still arrive
 	housekeepEvery = 15 * time.Second
+	hooksKept      = 64 // an agent's last reports kept per session, for a belay that was away when they came
 )
+
+// hookEv is one report from an agent's hook in a session: what it said, and when.
+type hookEv struct {
+	seq   uint64
+	at    time.Time
+	agent string
+	body  map[string]any
+}
+
+// frame is the event as belay gets it. `age` rather than a time: the clocks here and there need not agree.
+func (e hookEv) frame(id string) []byte {
+	b, _ := json.Marshal(map[string]any{"ev": "hook", "id": id, "seq": e.seq, "agent": e.agent, "body": e.body, "age": time.Since(e.at).Milliseconds()})
+	return frame(fEvent, b)
+}
 
 type session struct {
 	id      string
@@ -46,6 +61,8 @@ type session struct {
 	exited  time.Time
 	cols    int
 	rows    int
+	hooks   []hookEv // the agent's last reports, numbered from 1 in `hookSeq`
+	hookSeq uint64
 	clients map[*client]bool
 	pausers map[*client]bool
 	resume  chan struct{}
@@ -109,6 +126,8 @@ type holder struct {
 	idleFrom time.Time
 	env      []string
 	shell    string
+	self     string // this binary, which a session's hooks run to report through the holder
+	noHooks  bool
 }
 
 func sockPath(dir string) string {
@@ -143,6 +162,9 @@ func runDaemon(dir string) error {
 		}
 	}
 	h := &holder{dir: dir, sessions: map[string]*session{}, clients: map[*client]bool{}, idleFrom: time.Now(), env: setEnv(cleanEnv(os.Environ()), "BELAY_HOME", dir), shell: loginShell()}
+	h.self, _ = os.Executable()
+	// For tests: a holder as they were before hooks went through it.
+	h.noHooks = os.Getenv("BELAY_HOLD_NO_HOOKS") != ""
 	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
@@ -197,7 +219,7 @@ func cleanEnv(env []string) []string {
 	for _, kv := range env {
 		k := kv[:strings.IndexByte(kv+"=", '=')]
 		switch k {
-		case "SSH_AUTH_SOCK", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TERM", "BELAY_SESSION", "BELAY_URL", "BELAY_SESSION_NAME", "BELAY_HOME":
+		case "SSH_AUTH_SOCK", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TERM", "BELAY_SESSION", "BELAY_URL", "BELAY_SESSION_NAME", "BELAY_HOME", "BELAY_HOLD", "BELAY_HOLD_ID", "BELAY_HOLD_NO_HOOKS":
 			continue
 		}
 		out = append(out, kv)
@@ -242,7 +264,11 @@ func (h *holder) serve(conn net.Conn) {
 		c.close()
 	}()
 	// features: what this holder does that an older one of the same protocol does not.
-	hello, _ := json.Marshal(map[string]any{"proto": ProtoVersion, "version": version, "pid": os.Getpid(), "features": []string{"interactive"}})
+	features := []string{"interactive", "hooks"}
+	if h.noHooks {
+		features = features[:1]
+	}
+	hello, _ := json.Marshal(map[string]any{"proto": ProtoVersion, "version": version, "pid": os.Getpid(), "features": features})
 	c.send(frame(fHello, hello))
 	r := bufio.NewReaderSize(conn, 64<<10)
 	for {
@@ -325,6 +351,15 @@ func (h *holder) handle(c *client, req map[string]any) map[string]any {
 		if from < s.end {
 			c.send(outputFrame(s.id, from, s.buf[len(s.buf)-int(s.end-from):]))
 		}
+		// A belay that takes hooks says the last one it had: what came while it was away follows.
+		if _, ok := req["hooks"]; ok {
+			since := uint64(num(req, "hooks"))
+			for _, e := range s.hooks {
+				if e.seq > since {
+					c.send(e.frame(s.id))
+				}
+			}
+		}
 		if s.running {
 			s.clients[c] = true
 		} else {
@@ -332,6 +367,27 @@ func (h *holder) handle(c *client, req map[string]any) map[string]any {
 		}
 		s.mu.Unlock()
 		return nil
+	case "hook":
+		// From `belay-hold hook`, run by an agent's hook inside the session: on to whoever follows the session,
+		// and kept for a belay that is away.
+		s := h.get(id)
+		if s == nil {
+			return fail("no session %s", id)
+		}
+		body, _ := req["body"].(map[string]any)
+		s.mu.Lock()
+		s.hookSeq++
+		e := hookEv{seq: s.hookSeq, at: time.Now(), agent: str(req, "agent"), body: body}
+		s.hooks = append(s.hooks, e)
+		if len(s.hooks) > hooksKept {
+			s.hooks = append([]hookEv(nil), s.hooks[len(s.hooks)-hooksKept:]...)
+		}
+		f := e.frame(s.id)
+		for c := range s.clients {
+			c.send(f)
+		}
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "seq": e.seq}
 	case "detach":
 		if s := h.get(id); s != nil {
 			h.detach(s, c)
@@ -446,7 +502,7 @@ func signalNamed(n string) syscall.Signal {
 
 func (s *session) info() map[string]any {
 	return map[string]any{"id": s.id, "pid": s.pid, "running": s.running, "code": s.code, "signal": s.signal,
-		"start": s.start(), "end": s.end, "cols": s.cols, "rows": s.rows}
+		"start": s.start(), "end": s.end, "cols": s.cols, "rows": s.rows, "hooks": s.hookSeq}
 }
 
 func (s *session) exitEvent() []byte {
@@ -519,6 +575,11 @@ func (h *holder) spawn(req map[string]any) map[string]any {
 			v, _ := e[k].(string)
 			env = setEnv(env, k, v)
 		}
+	}
+	// What an agent's hook reports through: this holder, and the session's name in it.
+	if h.self != "" && !h.noHooks {
+		env = setEnv(env, "BELAY_HOLD", h.self)
+		env = setEnv(env, "BELAY_HOLD_ID", id)
 	}
 	if !hasEnv(env, "SHELL") {
 		env = append(env, "SHELL="+h.shell)

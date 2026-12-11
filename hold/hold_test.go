@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -216,4 +217,74 @@ func shortDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+func TestHooksGoThroughTheHolderAndWaitForBelay(t *testing.T) {
+	dir := shortDir(t)
+	go runDaemon(dir)
+	a := dialHolder(t, dir)
+	if res := a.req("spawn", map[string]any{"id": "inst.s1", "script": `echo "id=$BELAY_HOLD_ID hold=${BELAY_HOLD:+set}"; cat`, "cols": 80, "rows": 24}); res["ok"] != true {
+		t.Fatalf("spawn: %v", res)
+	}
+	a.req("attach", map[string]any{"id": "inst.s1", "from": 0, "hooks": 0})
+	a.waitFor("inst.s1", "id=inst.s1 hold=set")
+	hooks := func(c *tclient) []string {
+		var out []string
+		for _, ev := range c.evs {
+			if ev["ev"] == "hook" {
+				body := ev["body"].(map[string]any)
+				out = append(out, fmt.Sprintf("%v:%v:%v", ev["seq"], ev["agent"], body["hook_event_name"]))
+			}
+		}
+		return out
+	}
+	// As the agent's hook does it: `belay-hold hook claude`, the payload on stdin, in the session's environment.
+	send := func(payload string) {
+		t.Helper()
+		r, w, _ := os.Pipe()
+		go func() { w.WriteString(payload); w.Close() }()
+		stdin := os.Stdin
+		os.Stdin = r
+		defer func() { os.Stdin = stdin; r.Close() }()
+		t.Setenv("BELAY_HOLD_ID", "inst.s1")
+		t.Setenv("BELAY_HOME", dir)
+		if err := sendHook("/nowhere", "claude"); err != nil {
+			t.Fatalf("hook: %v", err)
+		}
+	}
+	send(`{"hook_event_name":"UserPromptSubmit","session_id":"c1","tool_input":{"content":"` + strings.Repeat("x", 100000) + `"}}`)
+	a.req("list", map[string]any{}) // the event is sent before this is answered
+	if got := hooks(a); len(got) != 1 || got[0] != "1:claude:UserPromptSubmit" {
+		t.Fatalf("the hook did not reach the client following the session: %v", got)
+	}
+	for _, ev := range a.evs {
+		if body, _ := ev["body"].(map[string]any); body != nil && (body["session_id"] != "c1" || body["tool_input"] != nil) {
+			t.Fatalf("only the payload's plain values go: %v", body)
+		}
+	}
+	// belay goes away; the agent carries on, and finishes.
+	a.conn.Close()
+	send(`{"hook_event_name":"PreToolUse","session_id":"c1"}`)
+	send(`{"hook_event_name":"Stop","session_id":"c1"}`)
+	// Back, saying the last it had: what it missed, in order, and nothing twice.
+	b := dialHolder(t, dir)
+	b.req("attach", map[string]any{"id": "inst.s1", "from": 0, "hooks": 1})
+	b.req("list", map[string]any{})
+	if got := strings.Join(hooks(b), " "); got != "2:claude:PreToolUse 3:claude:Stop" {
+		t.Fatalf("expected the two hooks it missed, got %q", got)
+	}
+	// A hook for a session the holder does not have is refused, so the script can try another way.
+	t.Setenv("BELAY_HOLD_ID", "inst.gone")
+	t.Setenv("BELAY_HOME", dir)
+	r, w, _ := os.Pipe()
+	w.WriteString("{}")
+	w.Close()
+	stdin := os.Stdin
+	os.Stdin = r
+	err := sendHook("/nowhere", "claude")
+	os.Stdin = stdin
+	if err == nil {
+		t.Fatalf("a hook for no session was taken")
+	}
+	b.req("forget", map[string]any{"id": "inst.s1"})
 }

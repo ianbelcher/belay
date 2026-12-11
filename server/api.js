@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { HttpError, readJson, sendJson, stripAnsi, expandHome, loginShell, shortId, isLocalRequest } from './util.js';
 import { coerceSettings } from './store.js';
+import { PING } from './sessions.js';
 import { resolveLocal, readTextFile, writeTextFile, listEntries } from './files.js';
 import { sendMedia, statFile } from './media.js';
 import { AGENT_IDS, BUILTIN_VARS, DEFAULT_TEMPLATES, EXIT_POLICIES, parseFields, launch, renderName, validateTemplate, normalizeTemplate } from '../shared/template-core.js';
@@ -277,19 +278,11 @@ export function createApi({ mgr, store, broadcast, dataDir, port, baseUrl, pages
     if (!isLocalRequest(req)) throw new HttpError(403, 'hooks are accepted from this machine only');
     const sid = url.searchParams.get('belay');
     const body = await readJson(req);
+    // belay asking itself, from a host, whether the hooks there reach it: only this belay answers its own name.
+    if (sid === PING + store.state.instance) return { ok: true, pong: true };
     const s = store.state.sessions.find((x) => x.id === sid);
     if (!s) return { ok: false, reason: 'unknown belay session' };
-    let changed = false;
-    // The id is rendered unescaped into the next command line, so only a plain token is kept (Claude and
-    // Codex use UUIDs, opencode ses_…).
-    const convId = String(body.session_id || '').trim();
-    if (/^[\w-]{1,128}$/.test(convId) && s.vars.session !== convId) {
-      s.vars = { ...s.vars, session: convId };
-      changed = true;
-      store.save();
-    }
-    if (mgr.applyHookEvent(s, body, m[0])) changed = true;
-    if (changed) mgr.emit('session', mgr.publicOf(s));
+    mgr.hook(s, m[0], body);
     return { ok: true, activity: s.activity?.state ?? null };
   });
 

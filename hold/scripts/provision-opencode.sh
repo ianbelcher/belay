@@ -16,14 +16,37 @@ cat > "$PLUGIN.tmp" <<'PLUGIN'
 // is working, idle or waiting for you, as Claude Code's hooks do. Does nothing outside belay.
 export const BelayPlugin = async () => {
   const sid = process.env.BELAY_SESSION, url = process.env.BELAY_URL;
-  if (!sid || !url) return {};
-  const post = (sessionId, event) => {
-    fetch(`${url}/api/hook/opencode?belay=${encodeURIComponent(sid)}`, {
+  const hold = process.env.BELAY_HOLD, hid = process.env.BELAY_HOLD_ID;
+  if (!sid || !(url || (hold && hid))) return {};
+  // Through the holder that runs this terminal, when it takes hooks (it reaches belay over the connection
+  // belay already has to it, and keeps what belay was away for); else straight to belay.
+  const viaHolder = async (body) => {
+    if (!hold || !hid) return false;
+    try {
+      const { spawn } = await import('node:child_process');
+      return await new Promise((resolve) => {
+        const c = spawn(hold, ['hook', 'opencode'], { stdio: ['pipe', 'ignore', 'ignore'] });
+        c.on('error', () => resolve(false));
+        c.on('exit', (code) => resolve(code === 0));
+        c.stdin.on('error', () => {});
+        c.stdin.end(body);
+      });
+    } catch { return false; }
+  };
+  const send = async (body) => {
+    if (await viaHolder(body) || !url) return;
+    await fetch(`${url}/api/hook/opencode?belay=${encodeURIComponent(sid)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, hook_event_name: event }),
+      body,
       signal: AbortSignal.timeout(3000),
     }).catch(() => {});
+  };
+  // One at a time, so that they arrive in the order they happened.
+  let last = Promise.resolve();
+  const post = (sessionId, event) => {
+    const body = JSON.stringify({ session_id: sessionId, hook_event_name: event });
+    last = last.then(() => send(body)).catch(() => {});
   };
   // Subagents run in child sessions; they are not the conversation to resume.
   const children = new Set();

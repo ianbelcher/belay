@@ -85,7 +85,8 @@ export function launch(template, vars, builtins) {
   const dest = sshDest(target).join(' ');
   const dir = String(at.dir || '');
   const port = builtins.port;
-  const there = `${dir ? `cd ${remoteDir(dir)} && ` : ''}${agent ? `BELAY_SESSION=${builtins.sid} BELAY_URL=http://127.0.0.1:${port} ` : ''}${cmd === SHELL_COMMAND ? 'exec $SHELL -l' : `exec $SHELL -lc ${q(cmd)}`}`;
+  const tunnelPort = builtins.tunnelPort || port;
+  const there = `${dir ? `cd ${remoteDir(dir)} && ` : ''}${agent ? `BELAY_SESSION=${builtins.sid} BELAY_URL=http://127.0.0.1:${tunnelPort} ` : ''}${cmd === SHELL_COMMAND ? 'exec $SHELL -l' : `exec $SHELL -lc ${q(cmd)}`}`;
   return {
     host: target,
     dir,
@@ -93,7 +94,7 @@ export function launch(template, vars, builtins) {
     provision,
     script: [provision, dir ? `cd ${remoteDir(dir)} || exit 1` : '', cmd].filter(Boolean).join('\n'),
     ssh: {
-      command: `ssh -t -o RemoteCommand=none ${agent ? `-R ${port}:127.0.0.1:${port} ` : ''}${dest} ${shq(there)}`,
+      command: `ssh -t -o RemoteCommand=none ${agent ? `-R ${tunnelPort}:127.0.0.1:${port} ` : ''}${dest} ${shq(there)}`,
       provision: [agent ? `ssh -o RemoteCommand=none ${dest} 'sh -s' < ${builtins.belaydir}/hold/scripts/provision-${agent.id}.sh` : '', own].filter(Boolean).join('\n'),
     },
   };

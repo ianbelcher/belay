@@ -7,11 +7,15 @@ import headless from '@xterm/headless';
 import serializeAddon from '@xterm/addon-serialize';
 import { shortId, nowIso, loginShell, atomicWriteSync, expandHome, HttpError, clamp, log } from './util.js';
 import { fileURLToPath } from 'node:url';
-import { launch, describeLaunch, renderName, parseFields, EXIT_POLICIES } from '../shared/template-core.js';
-import { localHost, remoteHost, CannotHold } from './hold.js';
+import { AGENT_IDS, launch, describeLaunch, renderName, parseFields, EXIT_POLICIES } from '../shared/template-core.js';
+import { localHost, remoteHost, hookTunnel, CannotHold } from './hold.js';
 import { HOST_RE, USER_RE, parseTarget } from '../shared/ssh.js';
 import { sessionName } from '../shared/names.js';
 import { configUser } from './ssh.js';
+
+/** A hook's `belay=` that is no session: belay asking, from a host, whether hooks there reach it (`ping.<instance>`). */
+export const PING = 'ping.';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const BELAY_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -82,13 +86,15 @@ function utf8Cut(b) {
  * and belay, started again, follows on from exactly there.
  */
 export class SessionManager extends EventEmitter {
-  constructor({ store, dataDir, baseUrl, port }) {
+  constructor({ store, dataDir, baseUrl, port, tunnelPort }) {
     super();
     this.store = store;
     this.state = store.state;
     this.dataDir = dataDir;
     this.baseUrl = baseUrl;
     this.port = port;
+    // The port on a host that is tunnelled back to this belay's, for the agents' hooks there: the same number.
+    this.tunnelPort = tunnelPort || port;
     this.rt = new Map();
     this.hosts = new Map();
     this.scrollDir = path.join(dataDir, 'scrollback');
@@ -105,7 +111,7 @@ export class SessionManager extends EventEmitter {
     const key = target || '';
     let h = this.hosts.get(key);
     if (!h) {
-      h = key ? remoteHost(key, { tunnelPort: this.port }) : localHost({ dir: process.env.BELAY_HOLD_DIR || this.dataDir });
+      h = key ? remoteHost(key, { tunnel: { remote: this.tunnelPort, local: this.port } }) : localHost({ dir: process.env.BELAY_HOLD_DIR || this.dataDir });
       h.on('state', (state, why) => this.onHostState(h, state, why));
       this.hosts.set(key, h);
     }
@@ -117,8 +123,71 @@ export class SessionManager extends EventEmitter {
     const h = this.hosts.get(target);
     if (!h || !target) return;
     for (const r of this.rt.values()) if (r.run?.host === h) return;
-    h.stop();
     this.hosts.delete(target);
+    this.letGo(h);
+    this.checkTunnels(h);
+  }
+
+  /** Ends a host's connections: the holder's, and the tunnel of its own if it has one. */
+  letGo(h) {
+    h.stop();
+    clearTimeout(h.tunnelTimer);
+    const side = h.side;
+    h.side = null;
+    side?.kill();
+  }
+
+  /** The tunnel back to belay may have been another host's connection (two names for one machine): the others look again. */
+  checkTunnels(but) {
+    for (const o of this.hosts.values()) if (o !== but && o.key) this.ensureTunnel(o);
+  }
+
+  /**
+   * Sees to it that an agent's hooks on a host reach this belay, by asking there: the holder runs a `curl` to
+   * the tunnel's port, and this belay knows its own answer. ssh does not say when a host refuses the tunnel
+   * (the port is held there by a connection that has died but not yet gone, or by this belay's connection to
+   * the same machine under another name), and what holds the port may go at any time. So belay asks whenever a
+   * connection comes up or one of its others goes, and when nothing answers it opens a tunnel of its own,
+   * again and again (every five minutes at the slowest) until it has the port.
+   */
+  async ensureTunnel(h) {
+    if (!h.key || h.stopped || h.state !== 'up') return;
+    // A holder that takes hooks passes them on over its own connection: nothing there needs the tunnel.
+    if (h.takesHooks) return;
+    if (h.tunnelBusy) { h.tunnelAgain = true; return; }
+    h.tunnelBusy = true;
+    clearTimeout(h.tunnelTimer);
+    const url = `http://127.0.0.1:${this.tunnelPort}/api/hook/${AGENT_IDS[0]}?belay=${PING}${this.state.instance}`;
+    const answers = () => h.exec(['/bin/sh', '-c', `command -v curl >/dev/null 2>&1 || exit 3; curl -s -m 4 -X POST -H 'Content-Type: application/json' -d '{}' '${url}' | grep -q '"pong"'`]);
+    const said = (state, text) => { if (h.tunnelSaid !== state) { h.tunnelSaid = state; log(text); } };
+    try {
+      do {
+        h.tunnelAgain = false;
+        let code = await answers();
+        if (code !== 0 && code !== 3 && code !== null && !h.stopped) {
+          const old = h.side;
+          h.side = null;
+          old?.kill();
+          const side = hookTunnel(h.key, { remote: this.tunnelPort, local: this.port });
+          h.side = side;
+          side.once('exit', () => { if (h.side === side) { h.side = null; this.ensureTunnel(h); } });
+          // It answers once ssh has logged in and the host has given it the port.
+          for (let i = 0; i < 8 && code !== 0 && code !== null && h.side === side; i++) { await sleep(1000); code = await answers(); }
+          if (code !== 0 && h.side === side) { h.side = null; side.kill(); }
+        }
+        if (h.stopped) { const side = h.side; h.side = null; side?.kill(); return; }
+        if (code === 0) {
+          h.tunnelBackoff = 0;
+          said(h.side ? 'ok-own' : 'ok', `hooks on ${h.key} reach belay${h.side ? ' through a tunnel of their own' : ''}`);
+        } else if (code === 3) {
+          said('nocurl', `hooks on ${h.key} cannot report: there is no curl there`);
+        } else if (code !== null) {
+          h.tunnelBackoff = Math.min(Math.max((h.tunnelBackoff || 0) * 2, 5000), 300000);
+          said('no', `hooks on ${h.key} do not reach belay: port ${this.tunnelPort} there is taken by something else; trying again`);
+          if (!h.tunnelAgain) h.tunnelTimer = setTimeout(() => this.ensureTunnel(h), h.tunnelBackoff);
+        }
+      } while (h.tunnelAgain);
+    } finally { h.tunnelBusy = false; }
   }
 
   /** Sessions show whether their host is connected; a holder coming back also gets tidied. */
@@ -131,6 +200,8 @@ export class SessionManager extends EventEmitter {
       if (s.link !== link || s.linkNote !== note) { s.link = link; s.linkNote = note; this.emit('session', this.publicOf(s)); }
     }
     if (state === 'up') this.tidy(h).catch((e) => log(`tidying ${h.key || 'this machine'}: ${e.message}`));
+    if (state === 'up') this.ensureTunnel(h);
+    else if (h.key) this.checkTunnels(h);
     if (state === 'cannot') {
       for (const s of this.state.sessions) { const r = this.rt.get(s.id); if (r?.run?.host === h) this.onLost(s, r, r.run, new Error(why)); }
     }
@@ -145,6 +216,8 @@ export class SessionManager extends EventEmitter {
       const s = this.state.sessions.find((y) => this.hid(y) === x.id);
       const r = s && this.rt.get(s.id);
       if (r?.run?.host === h && r.run.hid === x.id) continue;
+      // Running on this machine under another of its names (two hosts in your ssh config, one holder): the same process.
+      if (r?.run?.hid === x.id && x.running && r.run.pid === x.pid) continue;
       if (s && r?.starting) continue;
       await h.request('forget', { id: x.id }).catch(() => {});
     }
@@ -194,7 +267,7 @@ export class SessionManager extends EventEmitter {
   }
 
   builtins(s) {
-    return { shell: loginShell(), cwd: s.cwd, home: os.homedir(), name: s.name, sid: s.id, port: this.port, url: this.baseUrl, belaydir: BELAY_DIR };
+    return { shell: loginShell(), cwd: s.cwd, home: os.homedir(), name: s.name, sid: s.id, port: this.port, tunnelPort: this.tunnelPort, url: this.baseUrl, belaydir: BELAY_DIR };
   }
 
   publicOf(s) {
@@ -282,10 +355,12 @@ export class SessionManager extends EventEmitter {
     if (r) {
       r.removing = true;
       this.clearTimers(r);
+      const key = r.run?.host.key;
       if (r.run) await this.killAndWait(r);
       r.disposed = true;
       r.term.dispose();
       this.rt.delete(id);
+      if (key) this.dropIdleHost(key);
     }
     this.state.sessions = this.state.sessions.filter((x) => x.id !== id);
     this.store.save();
@@ -362,7 +437,7 @@ export class SessionManager extends EventEmitter {
           host = h;
           cwd = '';
           // The hooks of an agent there report through the tunnel the connection carries.
-          env.BELAY_URL = `http://127.0.0.1:${this.port}`;
+          env.BELAY_URL = `http://127.0.0.1:${this.tunnelPort}`;
         } catch (e) {
           this.dropIdleHost(plan.host);
           if (!(e instanceof CannotHold)) throw e;
@@ -377,6 +452,8 @@ export class SessionManager extends EventEmitter {
       // Deleted while it was starting: what was started goes too.
       if (r.removing) { host.request('forget', { id: hid }).catch(() => {}); return; }
       const run = { host, hid, pid: res.pid, plain: !!plain, carry: Buffer.alloc(0) };
+      // A new process in the holder: its hooks are numbered from 1 again.
+      s.hookSeq = 0;
       r.run = run;
       r.hadProcess = true;
       r.fed = 0;
@@ -442,7 +519,33 @@ export class SessionManager extends EventEmitter {
       },
       lost: (err) => this.onLost(s, r, run, err),
       exit: (ev) => this.onExit(s, r, run, ev.code, ev.signal),
-    });
+      // What the agent's hooks report, through the holder; `age` is how long ago, for one kept while belay was away.
+      hook: (ev) => {
+        if (r.run !== run) return;
+        s.hookSeq = ev.seq;
+        if (AGENT_IDS.includes(ev.agent)) this.hook(s, ev.agent, ev.body || {}, new Date(Date.now() - Math.max(0, Number(ev.age) || 0)).toISOString());
+        this.store.save();
+      },
+    }, s.hookSeq || 0);
+  }
+
+  /**
+   * An agent's hook reported for a session, through its holder or posted to belay: the conversation's id (for
+   * resuming) and the activity. `at` is when, if not now.
+   */
+  hook(s, agent, body, at) {
+    let changed = false;
+    // The id is rendered unescaped into the next command line, so only a plain token is kept (Claude and
+    // Codex use UUIDs, opencode ses_…).
+    const convId = String(body.session_id || '').trim();
+    if (/^[\w-]{1,128}$/.test(convId) && s.vars.session !== convId) {
+      s.vars = { ...s.vars, session: convId };
+      changed = true;
+      this.store.save();
+    }
+    if (this.applyHookEvent(s, body, agent, at)) changed = true;
+    if (changed) this.emit('session', this.publicOf(s));
+    return changed;
   }
 
   /**
@@ -680,7 +783,7 @@ export class SessionManager extends EventEmitter {
    * ended, even when a relaunch has just resumed it, and working since the prompt, through any pause for
    * permission. A turn cut off by the agent stopping ends when it stopped.
    */
-  applyHookEvent(s, body, agent = 'claude') {
+  applyHookEvent(s, body, agent = 'claude', at = null) {
     const ev = String(body.hook_event_name || '');
     let state = ACTIVITY_BY_EVENT[ev];
     if (state === undefined) return false;
@@ -688,7 +791,7 @@ export class SessionManager extends EventEmitter {
       const kind = String(body.notification_type || body.message || '').toLowerCase();
       state = /idle/.test(kind) ? 'idle' : 'attention';
     }
-    const now = nowIso();
+    const now = at || nowIso();
     const conv = String(body.session_id || '').trim() || s.vars?.session || null;
     if (conv && s.turn?.conv !== conv) s.turn = { conv, agent, startedAt: null, endedAt: null };
     const t = s.turn;
@@ -817,6 +920,6 @@ export class SessionManager extends EventEmitter {
     }
     await Promise.all(saves);
     this.store.saveSync();
-    for (const h of this.hosts.values()) h.stop();
+    for (const h of this.hosts.values()) this.letGo(h);
   }
 }

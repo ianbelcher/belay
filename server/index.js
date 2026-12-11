@@ -28,6 +28,8 @@ export function config(env = process.env) {
     port,
     dataDir: path.resolve(expandHome(env.BELAY_DATA_DIR || path.join(os.homedir(), '.belay'))),
     token: env.BELAY_TOKEN || '',
+    // For the tests, where the host is this machine and belay's own port is taken on it: another one there.
+    tunnelPort: Number(env.BELAY_TUNNEL_PORT) || port,
   };
 }
 
@@ -82,7 +84,7 @@ export function start(cfg = config()) {
   const baseUrl = `http://${cfg.host === '0.0.0.0' ? '127.0.0.1' : cfg.host}:${cfg.port}`;
   const store = new Store(cfg.dataDir);
   store.load();
-  const mgr = new SessionManager({ store, dataDir: cfg.dataDir, baseUrl, port: cfg.port });
+  const mgr = new SessionManager({ store, dataDir: cfg.dataDir, baseUrl, port: cfg.port, tunnelPort: cfg.tunnelPort });
   const tunnels = new Tunnels();
   const pages = createPages({ store, token: cfg.token, tunnels });
   let broadcastRef = () => {};

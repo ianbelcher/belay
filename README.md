@@ -401,8 +401,24 @@ Every session carries `BELAY_SESSION` and `BELAY_URL` in its environment, and `B
 the holder keeps the agents' setup scripts (it carries them, so a host needs nothing else). Claude
 templates run `provision-claude.sh` first, which installs `~/.belay/claude-hook.sh` and registers
 it in `~/.claude/settings.json` for `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
-`PreToolUse`, `Stop` and `Notification`. On a host, belay's connection to the holder carries a
-reverse tunnel, so the hooks there reach belay. The setup is idempotent and silent once
+`PreToolUse`, `Stop` and `Notification`.
+
+The hook hands what the agent reports to the holder that runs the session (`belay-hold hook`),
+and the holder passes it to belay over the connection belay already has to it, here or on a
+host. Nothing else has to be reachable: no port, no tunnel, and two belays using one server each
+get their own sessions' reports. What an agent reports while belay is away (closed, asleep, off
+the network) is kept by the holder, the last 64 reports of each session, and belay gets it when
+it is back, so a tab does not stay on "working" for a turn that ended meanwhile.
+
+A holder from before 0.1.4 does not do this, and one keeps running for as long as it has
+sessions. Sessions in it report straight to belay with `curl`: on a host, through a reverse
+tunnel that belay's connection to the holder carries. belay checks from the host that the
+tunnel works, each time a connection comes up or another goes, and opens one of its own when it
+does not (the port there was still held by a connection that had died, or by belay's connection
+to the same machine under another name), trying again until it has it. A session on a host
+belay cannot keep a holder on (plain ssh) reports through a tunnel of its own ssh connection.
+
+The setup is idempotent and silent once
 installed; Claude's and Codex's need `python3` or `node` where the agent runs to edit the settings
 file (both agents need one of them anyway).
 
@@ -459,7 +475,8 @@ field belay says where ssh will really connect (`ssh -G`, which connects to noth
 - **One login per host.** belay's short connections to a host (files, media, putting the holder
   there) share one ssh login (ControlMaster, sockets in `~/.belay/ssh`, or `/tmp/belay-<uid>` when that path is too long for a socket), kept ten minutes after
   the last and closed when belay quits: file lists are quick, and a key's passphrase or a second
-  factor is asked for once. The holder's connection uses it when it is there.
+  factor is asked for once. The holder's connection is a login of its own: it carries the hooks'
+  tunnel, which must last as long as it does.
 - **A host met for the first time** is trusted on first use (`StrictHostKeyChecking=accept-new`),
   so its first session is held rather than plain ssh; a host whose key has changed is still
   refused. A StrictHostKeyChecking of your own, for the host, is kept.
